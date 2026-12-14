@@ -17,7 +17,13 @@ constexpr int kMaxEnrollmentsPerUser = 1;
 ndk::ScopedAStatus Face::getSensorProps(std::vector<SensorProps>* return_val) {
     SensorProps props;
     props.commonProps.sensorId = kSensorId;
-    props.commonProps.sensorStrength = common::SensorStrength::WEAK;
+    if (selectedEngine() == EngineKind::Unavailable) {
+        return_val->clear();
+        return ndk::ScopedAStatus::ok();
+    }
+    props.commonProps.sensorStrength = selectedEngine() == EngineKind::MG
+                                               ? common::SensorStrength::CONVENIENCE
+                                               : common::SensorStrength::WEAK;
     props.commonProps.maxEnrollmentsPerUser = kMaxEnrollmentsPerUser;
     props.sensorType = FaceSensorType::RGB;
     props.halControlsPreview = true;
@@ -27,9 +33,12 @@ ndk::ScopedAStatus Face::getSensorProps(std::vector<SensorProps>* return_val) {
     return ndk::ScopedAStatus::ok();
 }
 
-ndk::ScopedAStatus Face::createSession(int32_t /*sensorId*/, int32_t userId,
+ndk::ScopedAStatus Face::createSession(int32_t sensorId, int32_t userId,
                                        const std::shared_ptr<ISessionCallback>& cb,
                                        std::shared_ptr<ISession>* return_val) {
+    if (sensorId != kSensorId || userId < 0 || !cb || selectedEngine() == EngineKind::Unavailable) {
+        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+    }
     *return_val = SharedRefBase::make<Session>(mHw, userId, cb);
     return ndk::ScopedAStatus::ok();
 }

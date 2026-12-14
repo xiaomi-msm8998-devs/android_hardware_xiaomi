@@ -12,6 +12,8 @@ vintf_fragment {
 cc_binary {
     name: "android.hardware.biometrics.face-service.xiaomi",
     init_rc: ["android.hardware.biometrics.face-service.xiaomi.rc"],
+    compile_multilib: "64",
+    cpp_std: "c++20",
     vintf_fragment_modules: ["android.hardware.biometrics.face-service.xiaomi.xml"],
     vendor: true,
     relative_install_path: "hw",
@@ -30,6 +32,7 @@ cc_binary {
         "libbase",
         "libbinder_ndk",
         "libcamera2ndk_vendor",
+        "libcrypto",
         "libdl",
         "liblog",
         "libmediandk",

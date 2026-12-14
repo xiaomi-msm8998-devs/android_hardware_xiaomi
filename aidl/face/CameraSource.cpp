@@ -12,7 +12,12 @@
 #include <camera/NdkCameraMetadata.h>
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstring>
+#include <memory>
+
+#include "AuthEngine.h"
 
 namespace aidl::android::hardware::biometrics::face {
 
@@ -20,6 +25,22 @@ namespace {
 
 constexpr int kMaxImages = 4;
 constexpr int kPreviewSize = std::min(CameraSource::kWidth, CameraSource::kHeight);
+constexpr auto kMeteringInterval = std::chrono::milliseconds(200);
+
+// The stock spot covers 540 units on each axis of the [-1000, 1000] camera grid.
+// The preview is center-cropped and AE coordinates are relative to the active array.
+std::array<int32_t, 5> meteringRegion(const FaceBounds& face, int width, int height) {
+    constexpr double radius = 270.0 / 2000;
+    constexpr int w = CameraSource::kWidth, h = CameraSource::kHeight;
+    const double scale = std::min(double(width) / w, double(height) / h);
+    const double x = (width + (face.left + face.right - w) * scale) * .5;
+    const double y = (height + (face.top + face.bottom - h) * scale) * .5;
+    auto edge = [](double value, int limit) {
+        return int32_t(std::lround(std::clamp(value, 0., double(limit))));
+    };
+    return {edge(x - radius * w * scale, width), edge(y - radius * h * scale, height),
+            edge(x + radius * w * scale, width), edge(y + radius * h * scale, height), 1000};
+}
 
 uint8_t clamp8(int v) {
     return static_cast<uint8_t>(std::clamp(v, 0, 255));
@@ -57,6 +78,15 @@ bool CameraSource::findFrontCamera() {
                 ACAMERA_OK) {
                 mSensorOrientation = entry.data.i32[0];
             }
+            if (ACameraMetadata_getConstEntry(chars, ACAMERA_CONTROL_MAX_REGIONS, &entry) ==
+                        ACAMERA_OK &&
+                entry.count == 3 && entry.data.i32[0] > 0 &&
+                ACameraMetadata_getConstEntry(chars, ACAMERA_SENSOR_INFO_ACTIVE_ARRAY_SIZE,
+                                              &entry) == ACAMERA_OK &&
+                entry.count == 4) {
+                mActiveWidth = entry.data.i32[2];
+                mActiveHeight = entry.data.i32[3];
+            }
         }
         ACameraMetadata_free(chars);
     }
@@ -87,10 +117,15 @@ void CameraSource::onImageAvailable(void* context, AImageReader* reader) {
     self->mCond.notify_all();
 }
 
-// Draws a mirrored, upright, center cropped square, like a selfie camera preview.
+// Mirror the front camera preview and crop it to an upright square.
 void CameraSource::renderPreview(const std::vector<uint8_t>& nv21) {
     ANativeWindow_Buffer buffer;
     if (ANativeWindow_lock(mPreview, &buffer, nullptr) != 0) return;
+    if (!buffer.bits || buffer.width != kPreviewSize || buffer.height != kPreviewSize ||
+        buffer.stride < kPreviewSize || buffer.format != AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM) {
+        ANativeWindow_unlockAndPost(mPreview);
+        return;
+    }
 
     const int rotation = (360 - mSensorOrientation % 360) % 360;
     const int rotatedWidth = rotation % 180 ? kHeight : kWidth;
@@ -151,9 +186,12 @@ bool CameraSource::start(ANativeWindow* preview) {
     if (!findFrontCamera()) return false;
 
     if (preview) {
+        if (ANativeWindow_setBuffersGeometry(preview, kPreviewSize, kPreviewSize,
+                                             AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM) != 0) {
+            LOG(ERROR) << "Failed to configure the enrollment preview";
+            return false;
+        }
         ANativeWindow_acquire(preview);
-        ANativeWindow_setBuffersGeometry(preview, kPreviewSize, kPreviewSize,
-                                         AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM);
         mPreview = preview;
     }
 
@@ -163,11 +201,10 @@ bool CameraSource::start(ANativeWindow* preview) {
         mFailed = false;
     }
 
-    ACameraDevice_StateCallbacks deviceCallbacks = {
-            .context = this,
-            .onDisconnected = onDisconnected,
-            .onError = onError,
-    };
+    ACameraDevice_StateCallbacks deviceCallbacks{};
+    deviceCallbacks.context = this;
+    deviceCallbacks.onDisconnected = onDisconnected;
+    deviceCallbacks.onError = onError;
     camera_status_t ret =
             ACameraManager_openCamera(mManager, mCameraId.c_str(), &deviceCallbacks, &mDevice);
     if (ret != ACAMERA_OK) {
@@ -195,11 +232,10 @@ bool CameraSource::start(ANativeWindow* preview) {
     ACameraOutputTarget_create(readerWindow, &mTarget);
     ACaptureRequest_addTarget(mRequest, mTarget);
 
-    ACameraCaptureSession_stateCallbacks sessionCallbacks = {
-            .onClosed = [](void*, ACameraCaptureSession*) {},
-            .onReady = [](void*, ACameraCaptureSession*) {},
-            .onActive = [](void*, ACameraCaptureSession*) {},
-    };
+    ACameraCaptureSession_stateCallbacks sessionCallbacks{};
+    sessionCallbacks.onClosed = [](void*, ACameraCaptureSession*) {};
+    sessionCallbacks.onReady = [](void*, ACameraCaptureSession*) {};
+    sessionCallbacks.onActive = [](void*, ACameraCaptureSession*) {};
     ret = ACameraDevice_createCaptureSession(mDevice, mOutputs, &sessionCallbacks, &mSession);
     if (ret != ACAMERA_OK) {
         LOG(ERROR) << "Failed to create capture session: " << ret;
@@ -214,7 +250,42 @@ bool CameraSource::start(ANativeWindow* preview) {
         stop();
         return false;
     }
+    mNextMetering = {};
     return true;
+}
+
+void CameraSource::updateMetering(const FaceBounds& face) {
+    using Clock = std::chrono::steady_clock;
+    const auto now = Clock::now();
+    if (!mSession || !mRequest || mActiveWidth <= 0 || mActiveHeight <= 0 || now < mNextMetering ||
+        face.left < 0 || face.top < 0 || face.right > kWidth || face.bottom > kHeight ||
+        face.left >= face.right || face.top >= face.bottom) {
+        return;
+    }
+
+    const auto region = meteringRegion(face, mActiveWidth, mActiveHeight);
+    if (region[0] >= region[2] || region[1] >= region[3]) return;
+    // Keep the original preview request intact in case the driver rejects the region.
+    mNextMetering = Clock::time_point::max();
+    std::unique_ptr<ACaptureRequest, decltype(&ACaptureRequest_free)> request(
+            ACaptureRequest_copy(mRequest), ACaptureRequest_free);
+    if (!request || ACaptureRequest_setEntry_i32(request.get(), ACAMERA_CONTROL_AE_REGIONS,
+                                                 region.size(), region.data()) != ACAMERA_OK) {
+        return;
+    }
+    auto* updated = request.get();
+    if (ACameraCaptureSession_setRepeatingRequest(mSession, nullptr, 1, &updated, nullptr) ==
+        ACAMERA_OK) {
+        mNextMetering = now + kMeteringInterval;
+        return;
+    }
+    if (ACameraCaptureSession_setRepeatingRequest(mSession, nullptr, 1, &mRequest, nullptr) !=
+        ACAMERA_OK) {
+        LOG(WARNING) << "Failed to restore the preview request";
+        std::lock_guard lock(mMutex);
+        mFailed = true;
+        mCond.notify_all();
+    }
 }
 
 void CameraSource::stop() {
@@ -256,13 +327,13 @@ bool CameraSource::nextFrame(std::vector<uint8_t>* nv21,
                              const std::function<bool()>& shouldStop) {
     std::unique_lock lock(mMutex);
     while (!mFrameAvailable && !mFailed) {
-        // Wake up periodically to check shouldStop.
+        // Cancellation does not wake the frame condition variable.
         auto wakeup = std::min(deadline,
                                std::chrono::steady_clock::now() + std::chrono::milliseconds(50));
         mCond.wait_until(lock, wakeup);
         if (shouldStop() || std::chrono::steady_clock::now() >= deadline) return false;
     }
-    if (mFailed) return false;
+    if (mFailed || shouldStop() || std::chrono::steady_clock::now() >= deadline) return false;
 
     mFrameAvailable = false;
     *nv21 = std::move(mFrame);
@@ -283,9 +354,19 @@ bool CameraSource::copyImage(AImage* image, std::vector<uint8_t>* nv21) {
         AImage_getPlaneData(image, 2, &v, &vLen) != AMEDIA_OK) {
         return false;
     }
-    AImage_getPlaneRowStride(image, 0, &yStride);
-    AImage_getPlaneRowStride(image, 1, &uvStride);
-    AImage_getPlanePixelStride(image, 1, &uvPixelStride);
+    if (AImage_getPlaneRowStride(image, 0, &yStride) != AMEDIA_OK ||
+        AImage_getPlaneRowStride(image, 1, &uvStride) != AMEDIA_OK ||
+        AImage_getPlanePixelStride(image, 1, &uvPixelStride) != AMEDIA_OK || !y || !u || !v ||
+        yStride < width || uvPixelStride <= 0) {
+        return false;
+    }
+
+    // YUV_420_888 chroma planes share strides. The last row may omit padding.
+    const int64_t chromaWidth = int64_t{width / 2 - 1} * uvPixelStride + 1;
+    if (uvStride < chromaWidth || int64_t{height - 1} * yStride + width > yLen ||
+        int64_t{height / 2 - 1} * uvStride + chromaWidth > std::min(uLen, vLen)) {
+        return false;
+    }
 
     nv21->resize(width * height * 3 / 2);
     uint8_t* dst = nv21->data();

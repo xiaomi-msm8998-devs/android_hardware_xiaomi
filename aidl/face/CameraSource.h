@@ -17,6 +17,8 @@
 
 namespace aidl::android::hardware::biometrics::face {
 
+struct FaceBounds;
+
 // Streams NV21 frames from the front camera, optionally rendering a preview into a surface.
 class CameraSource {
   public:
@@ -27,6 +29,7 @@ class CameraSource {
 
     bool start(ANativeWindow* preview);
     void stop();
+    void updateMetering(const FaceBounds& face);
 
     // Waits for the next frame until the deadline or until shouldStop returns true.
     bool nextFrame(std::vector<uint8_t>* nv21, std::chrono::steady_clock::time_point deadline,
@@ -46,6 +49,9 @@ class CameraSource {
     ACameraManager* mManager = nullptr;
     std::string mCameraId;
     int mSensorOrientation = 270;
+    int mActiveWidth = 0;
+    int mActiveHeight = 0;
+    std::chrono::steady_clock::time_point mNextMetering{};
 
     ANativeWindow* mPreview = nullptr;
     ACameraDevice* mDevice = nullptr;

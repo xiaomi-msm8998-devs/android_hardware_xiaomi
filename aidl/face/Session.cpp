@@ -12,11 +12,12 @@
 #include <android-base/parseint.h>
 #include <android-base/strings.h>
 #include <android/native_window_aidl.h>
+#include <stdlib.h>
 #include <unistd.h>
 #include <util/CancellationSignal.h>
 
+#include <algorithm>
 #include <cerrno>
-#include <random>
 
 namespace aidl::android::hardware::biometrics::face {
 
@@ -34,34 +35,35 @@ constexpr int kLockoutTimedFailures = 5;
 constexpr int kLockoutPermanentFailures = 20;
 constexpr auto kLockoutDuration = 30s;
 
-int64_t randomId() {
-    static std::mt19937_64 rng(std::random_device{}());
-    std::uniform_int_distribution<int64_t> dist(1, INT64_MAX);
-    return dist(rng);
+int64_t randomChallenge() {
+    uint64_t value;
+    do {
+        arc4random_buf(&value, sizeof(value));
+        value &= INT64_MAX;
+    } while (value == 0);
+    return static_cast<int64_t>(value);
 }
 
 AuthenticationFrame authFrame(AcquiredInfo info) {
-    AuthenticationFrame frame;
+    AuthenticationFrame frame{};
     frame.data.acquiredInfo = info;
     return frame;
 }
 
 EnrollmentFrame enrollFrame(AcquiredInfo info, EnrollmentStage stage) {
-    EnrollmentFrame frame;
+    EnrollmentFrame frame{};
     frame.stage = stage;
     frame.data.acquiredInfo = info;
     return frame;
 }
 
-// One face per user. Every user's face lives in the engine's single template under its own id.
+// Each user has one framework enrollment ID and one backend template ID.
 struct Enrollment {
     int32_t enrollmentId = 0;
     int32_t faceId = -1;
-    int64_t authenticatorId = 0;
-    bool requireAttention = true;
+    bool requireAttention = AuthEngine::supportsAttention();
 };
 
-// Keyed by user id.
 using Enrollments = std::map<int32_t, Enrollment>;
 
 Enrollments loadEnrollments() {
@@ -73,12 +75,16 @@ Enrollments loadEnrollments() {
         if (line.empty()) continue;
         auto fields = ::android::base::Split(line, " ");
         int32_t userId;
+        // Keep the five-field format used by existing enrollments.
+        int64_t legacyAuthenticatorId;
         Enrollment e;
         if (fields.size() != 5 || !::android::base::ParseInt(fields[0], &userId) ||
             !::android::base::ParseInt(fields[1], &e.enrollmentId) ||
             !::android::base::ParseInt(fields[2], &e.faceId) ||
-            !::android::base::ParseInt(fields[3], &e.authenticatorId)) {
-            LOG(ERROR) << "Ignoring malformed enrollment: " << line;
+            !::android::base::ParseInt(fields[3], &legacyAuthenticatorId) ||
+            (fields[4] != "0" && fields[4] != "1") || userId < 0 || e.enrollmentId <= 0 ||
+            e.faceId < 0) {
+            LOG(ERROR) << "Ignoring malformed face enrollment";
             continue;
         }
         e.requireAttention = fields[4] == "1";
@@ -91,23 +97,27 @@ bool saveEnrollments(const Enrollments& enrollments) {
     std::string content;
     for (const auto& [userId, e] : enrollments) {
         content += std::to_string(userId) + " " + std::to_string(e.enrollmentId) + " " +
-                   std::to_string(e.faceId) + " " + std::to_string(e.authenticatorId) + " " +
-                   (e.requireAttention ? "1" : "0") + "\n";
+                   std::to_string(e.faceId) + " 0 " + (e.requireAttention ? "1" : "0") + "\n";
     }
     return ::android::base::WriteStringToFile(content, kEnrollmentsFile);
 }
 
-// vold deletes /data/vendor_de/<user> together with the user, e.g. a deleted private space.
+// vold removes the user's device-encrypted directory when the user is deleted.
 bool userRemoved(int32_t userId) {
     std::string path = "/data/vendor_de/" + std::to_string(userId);
     return access(path.c_str(), F_OK) != 0 && errno == ENOENT;
 }
 
-// The framework never cleans up after removed users, so free their template slots here.
+// Reclaim template slots for users whose data has been removed.
 void pruneRemovedUsers(AuthEngine& auth, Enrollments* enrollments) {
     bool changed = false;
     for (auto it = enrollments->begin(); it != enrollments->end();) {
-        if (!userRemoved(it->first) || !auth.removeFace(it->second.faceId)) {
+        if (!userRemoved(it->first)) {
+            ++it;
+            continue;
+        }
+        auth.setUser(it->first);
+        if (!auth.removeFace(it->second.faceId)) {
             ++it;
             continue;
         }
@@ -129,14 +139,18 @@ std::shared_ptr<common::ICancellationSignal> Session::schedule(
         std::function<void(const std::future<void>&)> op) {
     std::promise<void> promise;
     std::future<void> future = promise.get_future();
-    mWorker.schedule(Callable::from([this, op = std::move(op), future = std::move(future)] {
+    auto task = Callable::from([this, op = std::move(op), future = std::move(future)] {
         std::lock_guard lock(mHw->lock);
         op(future);
-    }));
+    });
+    if (!mWorker.schedule(std::move(task))) {
+        mCb->onError(Error::UNABLE_TO_PROCESS, 0);
+    }
     return ndk::SharedRefBase::make<CancellationSignal>(std::move(promise));
 }
 
 bool Session::prepare() {
+    mHw->auth.setUser(mUserId);
     if (!mHw->auth.init()) {
         mCb->onError(Error::HW_UNAVAILABLE, 0);
         return false;
@@ -145,7 +159,7 @@ bool Session::prepare() {
 }
 
 ndk::ScopedAStatus Session::generateChallenge() {
-    int64_t challenge = randomId();
+    int64_t challenge = randomChallenge();
     {
         std::lock_guard lock(mChallengeLock);
         mChallenges.insert(challenge);
@@ -206,6 +220,7 @@ void Session::doEnroll(const keymaster::HardwareAuthToken& hat, ANativeWindow* p
 
     AuthEngine& auth = mHw->auth;
     pruneRemovedUsers(auth, &enrollments);
+    auth.setUser(mUserId);
 
     CameraSource& camera = mHw->camera;
     if (!camera.start(preview)) {
@@ -218,7 +233,7 @@ void Session::doEnroll(const keymaster::HardwareAuthToken& hat, ANativeWindow* p
         return;
     }
 
-    int32_t enrollmentId = static_cast<int32_t>(randomId() & INT32_MAX);
+    const int32_t enrollmentId = static_cast<int32_t>(arc4random_uniform(INT32_MAX)) + 1;
     auto deadline = std::chrono::steady_clock::now() + kEnrollTimeout;
     auto cancelled = [&] { return shouldCancel(cancel); };
 
@@ -226,7 +241,7 @@ void Session::doEnroll(const keymaster::HardwareAuthToken& hat, ANativeWindow* p
     std::optional<Error> error;
     bool done = false;
     int faceId = -1;
-    int lastRemaining = AuthEngine::kEnrollFrames;
+    int lastRemaining = selectedEngine() == EngineKind::MG ? 3 : AuthEngine::kEnrollFrames;
     AcquiredInfo lastInfo = AcquiredInfo::UNKNOWN;
     bool first = true;
 
@@ -237,7 +252,8 @@ void Session::doEnroll(const keymaster::HardwareAuthToken& hat, ANativeWindow* p
             first = false;
         }
 
-        Frame frame = {nv21.data(), CameraSource::kWidth, CameraSource::kHeight};
+        Frame frame = {nv21.data(), CameraSource::kWidth, CameraSource::kHeight, nv21.size(),
+                       preview != nullptr};
         AuthEngine::Result result = auth.enroll(frame);
         if (result.error) {
             error = result.error;
@@ -259,14 +275,18 @@ void Session::doEnroll(const keymaster::HardwareAuthToken& hat, ANativeWindow* p
     }
     camera.stop();
 
+    auth.cancel();
+    if (done && (cancelled() || std::chrono::steady_clock::now() >= deadline)) {
+        auth.removeFace(faceId);
+        done = false;
+    }
     if (!done) {
         if (!error) error = cancelled() ? Error::CANCELED : Error::TIMEOUT;
         mCb->onError(*error, 0);
         return;
     }
 
-    enrollments[mUserId] = {
-            .enrollmentId = enrollmentId, .faceId = faceId, .authenticatorId = randomId()};
+    enrollments[mUserId] = {.enrollmentId = enrollmentId, .faceId = faceId};
     if (!saveEnrollments(enrollments)) {
         PLOG(ERROR) << "Failed to save enrollment";
         auth.removeFace(faceId);
@@ -301,8 +321,6 @@ bool Session::checkLockoutLocked() {
 }
 
 void Session::onAuthenticationFailedLocked() {
-    mCb->onAuthenticationFailed();
-
     LockoutTracker& lockout = sLockouts[mUserId];
     lockout.failures++;
     if (lockout.failures >= kLockoutPermanentFailures) {
@@ -310,6 +328,8 @@ void Session::onAuthenticationFailedLocked() {
     } else if (lockout.failures % kLockoutTimedFailures == 0) {
         lockout.lockedUntil = std::chrono::steady_clock::now() + kLockoutDuration;
         mCb->onLockoutTimed(std::chrono::milliseconds(kLockoutDuration).count());
+    } else {
+        mCb->onAuthenticationFailed();
     }
 }
 
@@ -329,8 +349,8 @@ void Session::doAuthenticate(const std::future<void>& cancel) {
         mCb->onError(Error::HW_UNAVAILABLE, 0);
         return;
     }
-    if (auto error = auth.beginAuthenticate(camera.sensorOrientation(),
-                                            enrollment.requireAttention, enrollment.faceId)) {
+    if (auto error = auth.beginAuthenticate(camera.sensorOrientation(), enrollment.requireAttention,
+                                            enrollment.faceId)) {
         camera.stop();
         mCb->onError(*error, 0);
         return;
@@ -346,7 +366,7 @@ void Session::doAuthenticate(const std::future<void>& cancel) {
     AcquiredInfo lastInfo = AcquiredInfo::UNKNOWN;
 
     while (camera.nextFrame(&nv21, deadline, cancelled)) {
-        Frame frame = {nv21.data(), CameraSource::kWidth, CameraSource::kHeight};
+        Frame frame = {nv21.data(), CameraSource::kWidth, CameraSource::kHeight, nv21.size()};
         AuthEngine::Result result = auth.authenticate(frame);
         if (result.error) {
             error = result.error;
@@ -361,22 +381,31 @@ void Session::doAuthenticate(const std::future<void>& cancel) {
             matched = true;
             break;
         }
+        if (result.meter && !cancelled() && std::chrono::steady_clock::now() < deadline) {
+            camera.updateMetering(*result.meter);
+        }
     }
-    camera.stop();
+    // Notify the framework before a slow camera close on MG. The worker keeps the
+    // hardware lock until stop() returns, including when cancellation races a match.
+    const bool mgMatch = matched && selectedEngine() == EngineKind::MG;
+    if (!mgMatch) camera.stop();
 
-    if (matched) {
+    if (!auth.endAuthenticate()) {
+        mCb->onError(Error::HW_UNAVAILABLE, 0);
+    } else if (cancelled()) {
+        mCb->onError(Error::CANCELED, 0);
+    } else if (matched && std::chrono::steady_clock::now() < deadline) {
         sLockouts.erase(mUserId);
         // Only strong sensors mint auth tokens.
         mCb->onAuthenticationSucceeded(enrollment.enrollmentId, keymaster::HardwareAuthToken());
     } else if (error) {
         mCb->onError(*error, 0);
-    } else if (cancelled()) {
-        mCb->onError(Error::CANCELED, 0);
-    } else if (compared) {
+    } else if (compared && !mgMatch) {
         onAuthenticationFailedLocked();
     } else {
         mCb->onError(Error::TIMEOUT, 0);
     }
+    if (mgMatch) camera.stop();
 }
 
 ndk::ScopedAStatus Session::detectInteraction(
@@ -403,13 +432,13 @@ ndk::ScopedAStatus Session::removeEnrollments(const std::vector<int32_t>& enroll
     schedule([this, enrollmentIds](const std::future<void>&) {
         Enrollments enrollments = loadEnrollments();
         auto it = enrollments.find(mUserId);
-        if (it == enrollments.end() ||
-            std::find(enrollmentIds.begin(), enrollmentIds.end(), it->second.enrollmentId) ==
-                    enrollmentIds.end()) {
+        if (it == enrollments.end() || std::find(enrollmentIds.begin(), enrollmentIds.end(),
+                                                 it->second.enrollmentId) == enrollmentIds.end()) {
             mCb->onEnrollmentsRemoved(enrollmentIds);
             return;
         }
 
+        mHw->auth.setUser(mUserId);
         if (!mHw->auth.removeFace(it->second.faceId)) {
             mCb->onError(Error::UNABLE_TO_REMOVE, 0);
             return;
@@ -445,7 +474,8 @@ ndk::ScopedAStatus Session::setFeature(const keymaster::HardwareAuthToken&, Feat
     schedule([this, feature, enabled](const std::future<void>&) {
         Enrollments enrollments = loadEnrollments();
         auto it = enrollments.find(mUserId);
-        if (it == enrollments.end() || feature != Feature::REQUIRE_ATTENTION) {
+        if (it == enrollments.end() || feature != Feature::REQUIRE_ATTENTION ||
+            !AuthEngine::supportsAttention()) {
             mCb->onError(Error::UNABLE_TO_PROCESS, 0);
             return;
         }
@@ -460,26 +490,13 @@ ndk::ScopedAStatus Session::setFeature(const keymaster::HardwareAuthToken&, Feat
 }
 
 ndk::ScopedAStatus Session::getAuthenticatorId() {
-    schedule([this](const std::future<void>&) {
-        Enrollments enrollments = loadEnrollments();
-        auto it = enrollments.find(mUserId);
-        mCb->onAuthenticatorIdRetrieved(it != enrollments.end() ? it->second.authenticatorId : 0);
-    });
+    // Neither backend is a strong biometric authenticator.
+    mCb->onAuthenticatorIdRetrieved(0);
     return ndk::ScopedAStatus::ok();
 }
 
 ndk::ScopedAStatus Session::invalidateAuthenticatorId() {
-    schedule([this](const std::future<void>&) {
-        Enrollments enrollments = loadEnrollments();
-        auto it = enrollments.find(mUserId);
-        if (it == enrollments.end()) {
-            mCb->onAuthenticatorIdInvalidated(0);
-            return;
-        }
-        it->second.authenticatorId = randomId();
-        if (!saveEnrollments(enrollments)) PLOG(ERROR) << "Failed to save enrollments";
-        mCb->onAuthenticatorIdInvalidated(it->second.authenticatorId);
-    });
+    mCb->onAuthenticatorIdInvalidated(0);
     return ndk::ScopedAStatus::ok();
 }
 

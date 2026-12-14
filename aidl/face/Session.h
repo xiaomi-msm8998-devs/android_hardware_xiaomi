@@ -9,6 +9,8 @@
 #include <aidl/android/hardware/biometrics/face/ISessionCallback.h>
 #include <thread/WorkerThread.h>
 
+#include <chrono>
+#include <functional>
 #include <future>
 #include <map>
 #include <mutex>
@@ -92,10 +94,11 @@ class Session : public BnSession {
     std::shared_ptr<Hardware> mHw;
     int32_t mUserId;
     std::shared_ptr<ISessionCallback> mCb;
-    WorkerThread mWorker;
-
     std::mutex mChallengeLock;
     std::set<int64_t> mChallenges;
+
+    // Join the worker before destroying any state used by queued operations.
+    WorkerThread mWorker;
 
     static std::map<int32_t, LockoutTracker> sLockouts;
 };
